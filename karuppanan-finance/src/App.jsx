@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { 
   LogOut, Plus, Trash2, Edit2, X, 
   CalendarDays, ArrowRight, Wallet, ShieldCheck,
-  Search, MapPin, Phone, Users, TrendingUp, ChevronDown, Mail, WifiOff
+  Search, MapPin, Phone, Users, TrendingUp, ChevronDown, WifiOff
 } from 'lucide-react';
 import { db } from './db';
 import { useLiveQuery } from 'dexie-react-hooks';
@@ -26,6 +26,7 @@ export default function App() {
   const [confirmPassword, setConfirmPassword] = useState('');
   const [otp, setOtp] = useState('');
   const [showOtpInput, setShowOtpInput] = useState(false);
+  const [loginOtpSent, setLoginOtpSent] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [authError, setAuthError] = useState('');
   const [authSuccess, setAuthSuccess] = useState('');
@@ -55,7 +56,7 @@ export default function App() {
     };
   }, []);
 
-  // Listen for Auth changes (LocalStorage only - NO FIREBASE)
+  // Load saved user from LocalStorage
   useEffect(() => {
     const savedUser = localStorage.getItem('financeUser');
     if (savedUser) {
@@ -64,10 +65,10 @@ export default function App() {
     setLoading(false);
   }, []);
 
-  // Background Sync Engine
+  // Background Sync Engine (with JWT Authorization)
   useEffect(() => {
     const syncData = async () => {
-      if (!isOnline || !user) return;
+      if (!isOnline || !user || !user.token) return;
       try {
         const pendingClients = await db.clients.where({ isPendingSync: 1 }).toArray();
         
@@ -76,14 +77,32 @@ export default function App() {
           delete clientData.isPendingSync; 
           
           if (client.id.includes('-')) {
-            await fetch(`${API_URL}/clients`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(clientData) });
+            await fetch(`${API_URL}/clients`, { 
+              method: 'POST', 
+              headers: { 
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${user.token}`
+              }, 
+              body: JSON.stringify(clientData) 
+            });
           } else {
-            await fetch(`${API_URL}/clients/${client.id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(clientData) });
+            await fetch(`${API_URL}/clients/${client.id}`, { 
+              method: 'PUT', 
+              headers: { 
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${user.token}`
+              }, 
+              body: JSON.stringify(clientData) 
+            });
           }
           await db.clients.update(client.id, { isPendingSync: 0 });
         }
 
-        const res = await fetch(`${API_URL}/clients?userId=${user.uid || user.email}&day=${selectedDay}`);
+        const res = await fetch(`${API_URL}/clients?userId=${user.uid || user.email}&day=${selectedDay}`, {
+          headers: {
+            'Authorization': `Bearer ${user.token}`
+          }
+        });
         if (res.ok) {
           const serverClients = await res.json();
           for (const sc of serverClients) {
@@ -103,9 +122,11 @@ export default function App() {
   }, [user, isOnline, selectedDay]);
 
   // --- CUSTOM AUTHENTICATION METHODS ---
+  // Login step 1: verify password, server emails an OTP
   const handleLogin = async (e) => {
     e.preventDefault();
     setAuthError('');
+    setAuthSuccess('');
     setIsSending(true);
     try {
       const res = await fetch(`${API_URL}/auth/login`, {
@@ -115,10 +136,39 @@ export default function App() {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error);
-      
+
+      if (!data.otpRequired) throw new Error('Server did not send an OTP. The backend may need to be redeployed.');
+      setLoginOtpSent(true);
+      setOtp('');
+      setAuthSuccess('Login OTP sent to ' + data.maskedEmail);
+    } catch (err) {
+      setAuthError(err.message);
+    } finally {
+      setIsSending(false);
+    }
+  };
+
+  // Login step 2: verify the OTP to get the session
+  const handleLoginVerify = async (e) => {
+    e.preventDefault();
+    setAuthError('');
+    setIsSending(true);
+    try {
+      const res = await fetch(`${API_URL}/auth/login/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier, otp })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error);
+
       setUser(data);
       localStorage.setItem('financeUser', JSON.stringify(data));
       setCurrentTab('dashboard');
+      setLoginOtpSent(false);
+      setPassword('');
+      setOtp('');
+      setAuthSuccess('');
     } catch (err) {
       setAuthError(err.message);
     } finally {
@@ -177,6 +227,8 @@ export default function App() {
   const handleLogout = () => {
     localStorage.removeItem('financeUser');
     setUser(null);
+    setLoginOtpSent(false);
+    setAuthSuccess('');
     setCurrentTab('dashboard');
   };
 
@@ -222,7 +274,7 @@ export default function App() {
     return <div className="min-h-screen flex items-center justify-center bg-slate-50 font-bold text-emerald-600">Loading App...</div>;
   }
 
-  // --- LOGIN SCREEN (NO FIREBASE) ---
+  // --- LOGIN / SIGNUP SCREEN ---
   if (!user) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-[#f4f7f9] p-4 font-sans selection:bg-emerald-500 selection:text-white">
@@ -268,19 +320,33 @@ export default function App() {
 
             {/* LOGIN FORM */}
             {isLoginMode ? (
-              <form onSubmit={handleLogin} className="space-y-4 animate-in fade-in">
-                <div>
-                  <label className="block text-sm font-bold text-slate-700 mb-2">Email or Phone Number</label>
-                  <input type="text" required value={identifier} onChange={e => setIdentifier(e.target.value)} className="w-full p-4 bg-gray-50 border border-slate-200 rounded-xl focus:bg-white focus:ring-4 focus:ring-emerald-500/10 focus:border-emerald-500 outline-none transition-all text-slate-900 font-medium" placeholder="admin@example.com or +919876543210" />
-                </div>
-                <div>
-                  <label className="block text-sm font-bold text-slate-700 mb-2">Password</label>
-                  <input type="password" required value={password} onChange={e => setPassword(e.target.value)} className="w-full p-4 bg-gray-50 border border-slate-200 rounded-xl focus:bg-white focus:ring-4 focus:ring-emerald-500/10 focus:border-emerald-500 outline-none transition-all text-slate-900 font-medium" placeholder="••••••••" />
-                </div>
-                <button type="submit" disabled={isSending} className="w-full bg-emerald-600 text-white py-4 rounded-xl font-bold hover:bg-emerald-700 shadow-lg shadow-emerald-500/20 mt-4 disabled:opacity-70">
-                  {isSending ? 'Logging in...' : 'Log In'}
-                </button>
-              </form>
+              !loginOtpSent ? (
+                <form onSubmit={handleLogin} className="space-y-4 animate-in fade-in">
+                  <div>
+                    <label className="block text-sm font-bold text-slate-700 mb-2">Email or Phone Number</label>
+                    <input type="text" required value={identifier} onChange={e => setIdentifier(e.target.value)} className="w-full p-4 bg-gray-50 border border-slate-200 rounded-xl focus:bg-white focus:ring-4 focus:ring-emerald-500/10 focus:border-emerald-500 outline-none transition-all text-slate-900 font-medium" placeholder="admin@example.com or +919876543210" />
+                  </div>
+                  <div>
+                    <label className="block text-sm font-bold text-slate-700 mb-2">Password</label>
+                    <input type="password" required value={password} onChange={e => setPassword(e.target.value)} className="w-full p-4 bg-gray-50 border border-slate-200 rounded-xl focus:bg-white focus:ring-4 focus:ring-emerald-500/10 focus:border-emerald-500 outline-none transition-all text-slate-900 font-medium" placeholder="••••••••" />
+                  </div>
+                  <button type="submit" disabled={isSending} className="w-full bg-emerald-600 text-white py-4 rounded-xl font-bold hover:bg-emerald-700 shadow-lg shadow-emerald-500/20 mt-4 disabled:opacity-70">
+                    {isSending ? 'Logging in...' : 'Log In'}
+                  </button>
+                </form>
+              ) : (
+                <form onSubmit={handleLoginVerify} className="space-y-4 animate-in fade-in">
+                  <div>
+                    <label className="block text-sm font-bold text-slate-700 mb-2">Enter the 6-digit login OTP sent to your email</label>
+                    <input type="text" inputMode="numeric" required value={otp} onChange={e => setOtp(e.target.value)} className="w-full p-4 bg-gray-50 border border-slate-200 rounded-xl focus:border-emerald-500 outline-none text-center tracking-[0.5em] text-lg font-medium" placeholder="------" maxLength={6} />
+                  </div>
+                  <button type="submit" disabled={isSending} className="w-full bg-emerald-600 text-white py-4 rounded-xl font-bold shadow-lg shadow-emerald-500/20 disabled:opacity-70 hover:bg-emerald-700 transition-all">
+                    {isSending ? 'Verifying...' : 'Verify & Log In'}
+                  </button>
+                  <button type="button" onClick={handleLogin} disabled={isSending} className="w-full text-emerald-600 font-bold text-sm mt-2 disabled:opacity-70">Resend OTP</button>
+                  <button type="button" onClick={() => { setLoginOtpSent(false); setOtp(''); setAuthError(''); setAuthSuccess(''); }} className="w-full text-slate-500 font-bold text-sm">Back to login</button>
+                </form>
+              )
             ) : (
               /* SIGNUP FORM */
               !showOtpInput ? (
@@ -325,7 +391,7 @@ export default function App() {
             <div className="mt-8 text-center border-t border-gray-100 pt-6">
               <p className="text-sm text-slate-600 font-medium">
                 {isLoginMode ? "Don't have an account? " : "Already have an account? "}
-                <button onClick={() => { setIsLoginMode(!isLoginMode); setAuthError(''); setShowOtpInput(false); }} className="text-emerald-600 font-bold hover:underline">
+                <button onClick={() => { setIsLoginMode(!isLoginMode); setAuthError(''); setAuthSuccess(''); setShowOtpInput(false); setLoginOtpSent(false); setOtp(''); }} className="text-emerald-600 font-bold hover:underline">
                   {isLoginMode ? "Sign up" : "Log in"}
                 </button>
               </p>
@@ -544,7 +610,7 @@ export default function App() {
   );
 }
 
-// --- MOBILE OPTIMIZED CLIENT CARD (OFFLINE ENABLED + i18n) ---
+// --- MOBILE OPTIMIZED CLIENT CARD (OFFLINE ENABLED + PAYMENT HISTORY + i18n) ---
 function MobileClientCard({ client }) {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
@@ -658,6 +724,23 @@ function MobileClientCard({ client }) {
           ) : (
             <div className="text-center text-xs font-bold text-emerald-600 bg-emerald-50 py-3 rounded-xl mb-4 border border-emerald-100">
               Loan is completely settled.
+            </div>
+          )}
+
+          {/* PAYMENT HISTORY LIST */}
+          {client.paymentHistory && client.paymentHistory.length > 0 && (
+            <div className="mb-4 bg-white rounded-xl border border-gray-200 p-3">
+              <p className="text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-2">
+                Payment History ({client.paymentHistory.length})
+              </p>
+              <div className="max-h-36 overflow-y-auto divide-y divide-gray-100">
+                {[...client.paymentHistory].reverse().map((payment, index) => (
+                  <div key={index} className="flex justify-between items-center py-2 text-xs">
+                    <span className="text-gray-500 font-medium">{payment.date}</span>
+                    <span className="font-bold text-emerald-600">+ ₹{payment.amount}</span>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
 

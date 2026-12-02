@@ -37,7 +37,43 @@ const ClientSchema = new mongoose.Schema({
 const Client = mongoose.model('Client', ClientSchema);
 
 // --- NodeMailer Email OTP System Setup ---
-const otpStore = {}; // Temporary memory store for OTPs
+const otpStore = {}; // Temporary memory store for OTPs, keyed by "purpose:email"
+const OTP_TTL_MS = 5 * 60 * 1000;
+const OTP_MAX_ATTEMPTS = 5;
+
+function issueOtp(purpose, email) {
+  const otp = Math.floor(100000 + Math.random() * 900000).toString();
+  otpStore[`${purpose}:${email}`] = { otp, expires: Date.now() + OTP_TTL_MS, attempts: 0 };
+  return otp;
+}
+
+// Returns true only for a correct, unexpired OTP; consumes it on success.
+function checkOtp(purpose, email, otp) {
+  const key = `${purpose}:${email}`;
+  const entry = otpStore[key];
+  if (!entry || Date.now() > entry.expires || entry.attempts >= OTP_MAX_ATTEMPTS) {
+    delete otpStore[key];
+    return false;
+  }
+  entry.attempts++;
+  if (entry.otp !== String(otp)) return false;
+  delete otpStore[key];
+  return true;
+}
+
+function sendOtpMail(email, otp, subject, heading) {
+  return transporter.sendMail({
+    from: 'Karuppanan Finance <deepeshkumart7@gmail.com>',
+    to: email,
+    subject,
+    html: `<h2>${heading}</h2><p>Your OTP is: <b style="font-size: 24px;">${otp}</b></p><p>It expires in 5 minutes.</p>`
+  });
+}
+
+function maskEmail(email) {
+  const [name, domain] = email.split('@');
+  return `${name.slice(0, 2)}***@${domain}`;
+}
 
 // Configure NodeMailer with your Gmail (Using Port 587 STARTTLS)
 const transporter = nodemailer.createTransport({
@@ -58,16 +94,13 @@ app.post('/api/auth/send-otp', async (req, res) => {
   const { email } = req.body;
   if (!email) return res.status(400).json({ error: 'Email is required' });
 
-  const otp = Math.floor(100000 + Math.random() * 900000).toString();
-  otpStore[email] = otp; 
-  
+  if (await User.findOne({ email })) {
+    return res.status(400).json({ error: 'An account with this email already exists.' });
+  }
+
+  const otp = issueOtp('signup', email);
   try {
-    await transporter.sendMail({
-      from: 'Karuppanan Finance <deepeshkumart7@gmail.com>',
-      to: email,
-      subject: 'Your Registration OTP',
-      html: `<h2>Welcome to Karuppanan Finance</h2><p>Your email verification OTP is: <b style="font-size: 24px;">${otp}</b></p>`
-    });
+    await sendOtpMail(email, otp, 'Your Registration OTP', 'Welcome to Karuppanan Finance');
     res.json({ message: 'OTP sent to email successfully' });
   } catch (error) {
     console.error("NODEMAILER ERROR:", error);
@@ -78,35 +111,48 @@ app.post('/api/auth/send-otp', async (req, res) => {
 // 2. Verify OTP & Register User
 app.post('/api/auth/register', async (req, res) => {
   const { email, phone, password, otp } = req.body;
-  
-  if (otpStore[email] && otpStore[email] === otp) {
-    try {
-      const user = new User({ email, phone, password });
-      await user.save();
-      delete otpStore[email]; // Clear OTP
-      res.json({ uid: user._id, email: user.email, phone: user.phone });
-    } catch (err) {
-      res.status(400).json({ error: 'Email or Phone number already exists.' });
-    }
-  } else {
-    res.status(400).json({ error: 'Invalid or expired OTP.' });
+
+  if (!checkOtp('signup', email, otp)) {
+    return res.status(400).json({ error: 'Invalid or expired OTP.' });
+  }
+  try {
+    const user = new User({ email, phone, password });
+    await user.save();
+    res.json({ uid: user._id, email: user.email, phone: user.phone });
+  } catch (err) {
+    res.status(400).json({ error: 'Email or Phone number already exists.' });
   }
 });
 
-// 3. Login with Email OR Phone
+// 3a. Login step 1: check password, then email an OTP (no session is granted yet)
 app.post('/api/auth/login', async (req, res) => {
   const { identifier, password } = req.body; // identifier can be email or phone
-  
+
   const user = await User.findOne({
     $or: [{ email: identifier }, { phone: identifier }],
     password: password
   });
+  if (!user) return res.status(401).json({ error: 'Invalid email/phone or password.' });
 
-  if (user) {
-    res.json({ uid: user._id, email: user.email, phone: user.phone });
-  } else {
-    res.status(401).json({ error: 'Invalid email/phone or password.' });
+  const otp = issueOtp('login', user.email);
+  try {
+    await sendOtpMail(user.email, otp, 'Your Login OTP', 'Karuppanan Finance Login');
+    res.json({ otpRequired: true, maskedEmail: maskEmail(user.email) });
+  } catch (error) {
+    console.error("NODEMAILER ERROR:", error);
+    res.status(500).json({ error: 'Failed to send login OTP' });
   }
+});
+
+// 3b. Login step 2: verify the OTP and return the user
+app.post('/api/auth/login/verify', async (req, res) => {
+  const { identifier, otp } = req.body;
+
+  const user = await User.findOne({ $or: [{ email: identifier }, { phone: identifier }] });
+  if (!user || !checkOtp('login', user.email, otp)) {
+    return res.status(401).json({ error: 'Invalid or expired OTP.' });
+  }
+  res.json({ uid: user._id, email: user.email, phone: user.phone });
 });
 
 // 4. Password Reset Route
