@@ -104,37 +104,46 @@ if (!process.env.MONGO_URI) {
 }
 
 // ---------------------------------------------------------------------------
-// Email (OTP delivery via Gmail SMTP)
+// Email (OTP delivery via Gmail SMTP only)
 // ---------------------------------------------------------------------------
 const GMAIL_USER = (process.env.GMAIL_USER || '').trim();
 const GMAIL_APP_PASSWORD = (process.env.GMAIL_APP_PASSWORD || '').replace(/\s+/g, '');
 
-const smtp =
-  GMAIL_USER && GMAIL_APP_PASSWORD
-    ? nodemailer.createTransport({
-        host: 'smtp.gmail.com',
-        port: 465,
-        secure: true,
-        connectionTimeout: 10000,
-        greetingTimeout: 10000,
-        socketTimeout: 15000,
-        auth: { user: GMAIL_USER, pass: GMAIL_APP_PASSWORD }
-      })
-    : null;
+function createGmailTransport(port, secure) {
+  return nodemailer.createTransport({
+    host: 'smtp.gmail.com',
+    port,
+    secure,
+    ...(secure ? {} : { requireTLS: true }),
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    socketTimeout: 15000,
+    auth: { user: GMAIL_USER, pass: GMAIL_APP_PASSWORD }
+  });
+}
 
-const mailProvider = smtp ? 'Gmail SMTP' : 'NONE';
+const smtpPrimary = GMAIL_USER && GMAIL_APP_PASSWORD ? createGmailTransport(465, true) : null;
+const smtpFallback = GMAIL_USER && GMAIL_APP_PASSWORD ? createGmailTransport(587, false) : null;
+
+const mailProvider = smtpPrimary ? 'Gmail SMTP' : 'NONE';
 console.log(`Mail provider: ${mailProvider}`);
-if (!smtp) {
+if (!smtpPrimary) {
   console.warn('WARNING: GMAIL_USER or GMAIL_APP_PASSWORD is not set. OTP emails cannot be sent.');
 } else {
-  smtp
+  smtpPrimary
     .verify()
-    .then(() => console.log('Gmail SMTP ready'))
-    .catch((err) => console.error('Gmail SMTP verify error:', err.message));
+    .then(() => console.log('Gmail SMTP ready (port 465)'))
+    .catch((err) => {
+      console.warn('Gmail SMTP port 465 verify failed, checking port 587:', err.message);
+      smtpFallback
+        .verify()
+        .then(() => console.log('Gmail SMTP ready (port 587)'))
+        .catch((err2) => console.error('Gmail SMTP verify error:', err2.message));
+    });
 }
 
 async function sendOtpEmail(to, otp, subject, heading) {
-  if (!smtp) {
+  if (!smtpPrimary) {
     throw new Error('Gmail SMTP is not configured (set GMAIL_USER and GMAIL_APP_PASSWORD)');
   }
   const html = `
@@ -145,7 +154,14 @@ async function sendOtpEmail(to, otp, subject, heading) {
       <p style="margin:16px 0 0;font-size:13px;color:#64748b">This code expires in 5 minutes. If you did not request it, you can safely ignore this email.</p>
     </div>
   `;
-  await smtp.sendMail({ from: `Karuppanan Finance <${GMAIL_USER}>`, to, subject, html });
+  const mail = { from: `Karuppanan Finance <${GMAIL_USER}>`, to, subject, html };
+  try {
+    await smtpPrimary.sendMail(mail);
+  } catch (err) {
+    if (err.responseCode === 535 || err.code === 'EAUTH') throw err;
+    console.warn('Gmail SMTP port 465 send failed, retrying port 587:', err.message);
+    await smtpFallback.sendMail(mail);
+  }
 }
 
 // ---------------------------------------------------------------------------
