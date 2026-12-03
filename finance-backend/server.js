@@ -104,38 +104,95 @@ if (!process.env.MONGO_URI) {
 }
 
 // ---------------------------------------------------------------------------
-// Email (OTP delivery via Gmail SMTP)
+// Email (OTP delivery via Google Apps Script HTTPS relay and/or Gmail SMTP)
 // ---------------------------------------------------------------------------
+const MAIL_WEBHOOK_URL = (process.env.MAIL_WEBHOOK_URL || '').trim();
+const MAIL_WEBHOOK_SECRET = (process.env.MAIL_WEBHOOK_SECRET || '').trim();
 const GMAIL_USER = (process.env.GMAIL_USER || '').trim();
 const GMAIL_APP_PASSWORD = (process.env.GMAIL_APP_PASSWORD || '').replace(/\s+/g, '');
+const MAIL_FROM = (process.env.MAIL_FROM || GMAIL_USER).trim();
 
-const smtp =
-  GMAIL_USER && GMAIL_APP_PASSWORD
-    ? nodemailer.createTransport({
-        host: 'smtp.gmail.com',
-        port: 465,
-        secure: true,
-        connectionTimeout: 10000,
-        greetingTimeout: 10000,
-        socketTimeout: 15000,
-        auth: { user: GMAIL_USER, pass: GMAIL_APP_PASSWORD }
-      })
-    : null;
+function createGmailTransport(port, secure) {
+  return nodemailer.createTransport({
+    host: 'smtp.gmail.com',
+    port,
+    secure,
+    ...(secure ? {} : { requireTLS: true }),
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    socketTimeout: 15000,
+    auth: { user: GMAIL_USER, pass: GMAIL_APP_PASSWORD }
+  });
+}
 
-const mailProvider = smtp ? 'Gmail SMTP' : 'NONE';
+const smtpPrimary = GMAIL_USER && GMAIL_APP_PASSWORD ? createGmailTransport(465, true) : null;
+const smtpFallback = GMAIL_USER && GMAIL_APP_PASSWORD ? createGmailTransport(587, false) : null;
+const hasWebhook = Boolean(MAIL_WEBHOOK_URL);
+
+const mailProvider =
+  hasWebhook && smtpPrimary
+    ? 'Apps Script HTTPS + Gmail SMTP'
+    : hasWebhook
+      ? 'Apps Script HTTPS'
+      : smtpPrimary
+        ? 'Gmail SMTP'
+        : 'NONE';
+
 console.log(`Mail provider: ${mailProvider}`);
-if (!smtp) {
-  console.warn('WARNING: GMAIL_USER or GMAIL_APP_PASSWORD is not set. OTP emails cannot be sent.');
-} else {
-  smtp
+if (!hasWebhook && !smtpPrimary) {
+  console.warn('WARNING: Set MAIL_WEBHOOK_URL (recommended on Render Free) or GMAIL_USER + GMAIL_APP_PASSWORD. OTP emails cannot be sent.');
+} else if (smtpPrimary) {
+  smtpPrimary
     .verify()
-    .then(() => console.log('Gmail SMTP ready'))
-    .catch((err) => console.error('Gmail SMTP verify error:', err.message));
+    .then(() => console.log('Gmail SMTP ready (port 465)'))
+    .catch((err) => {
+      console.warn('Gmail SMTP port 465 verify failed, checking port 587:', err.message);
+      smtpFallback
+        .verify()
+        .then(() => console.log('Gmail SMTP ready (port 587)'))
+        .catch((err2) => console.error('Gmail SMTP verify error:', err2.message));
+    });
+}
+
+// Apps Script Web Apps bypass outbound SMTP port blocks (465/587) on free cloud hosts via HTTPS (443).
+async function sendViaWebhook(to, subject, html, text) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
+  try {
+    const res = await fetch(MAIL_WEBHOOK_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ to, subject, html, text, secret: MAIL_WEBHOOK_SECRET }),
+      signal: controller.signal
+    });
+    const raw = await res.text();
+    let data = null;
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      throw new Error(`Mail webhook returned non-JSON HTTP ${res.status} (check "Who has access: Anyone" on Apps Script deploy)`);
+    }
+    if (!res.ok || !data?.ok) {
+      throw new Error(data?.error || `Mail webhook failed with HTTP ${res.status}`);
+    }
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function sendViaSmtp(mail) {
+  try {
+    await smtpPrimary.sendMail(mail);
+  } catch (err) {
+    if (err.responseCode === 535 || err.code === 'EAUTH') throw err;
+    console.warn('Gmail SMTP port 465 send failed, retrying port 587:', err.message);
+    await smtpFallback.sendMail(mail);
+  }
 }
 
 async function sendOtpEmail(to, otp, subject, heading) {
-  if (!smtp) {
-    throw new Error('Gmail SMTP is not configured (set GMAIL_USER and GMAIL_APP_PASSWORD)');
+  if (!hasWebhook && !smtpPrimary) {
+    throw new Error('Email provider is not configured (set MAIL_WEBHOOK_URL or GMAIL_USER and GMAIL_APP_PASSWORD)');
   }
   const html = `
     <div style="font-family:Arial,sans-serif;max-width:480px;margin:0 auto;padding:24px;border:1px solid #e2e8f0;border-radius:12px;color:#0f172a">
@@ -145,7 +202,18 @@ async function sendOtpEmail(to, otp, subject, heading) {
       <p style="margin:16px 0 0;font-size:13px;color:#64748b">This code expires in 5 minutes. If you did not request it, you can safely ignore this email.</p>
     </div>
   `;
-  await smtp.sendMail({ from: `Karuppanan Finance <${GMAIL_USER}>`, to, subject, html });
+  const text = `${heading}: Your Karuppanan Finance verification code is ${otp}. This code expires in 5 minutes.`;
+
+  if (hasWebhook) {
+    try {
+      await sendViaWebhook(to, subject, html, text);
+      return;
+    } catch (err) {
+      if (!smtpPrimary) throw err;
+      console.warn('Mail webhook send failed, falling back to Gmail SMTP:', err.message);
+    }
+  }
+  await sendViaSmtp({ from: `Karuppanan Finance <${MAIL_FROM}>`, to, subject, text, html });
 }
 
 // ---------------------------------------------------------------------------
