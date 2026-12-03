@@ -61,12 +61,32 @@ function checkOtp(purpose, email, otp) {
   return true;
 }
 
-function sendOtpMail(email, otp, subject, heading) {
+// Render's free tier blocks outbound SMTP (ports 25/465/587), so prefer an HTTPS
+// email API (Brevo) when BREVO_API_KEY is set; fall back to Gmail SMTP otherwise.
+async function sendOtpMail(email, otp, subject, heading) {
+  const html = `<h2>${heading}</h2><p>Your OTP is: <b style="font-size: 24px;">${otp}</b></p><p>It expires in 5 minutes.</p>`;
+  const fromEmail = process.env.MAIL_FROM || 'deepeshkumart7@gmail.com';
+
+  if (process.env.BREVO_API_KEY) {
+    const r = await fetch('https://api.brevo.com/v3/smtp/email', {
+      method: 'POST',
+      headers: { 'api-key': process.env.BREVO_API_KEY, 'Content-Type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({
+        sender: { name: 'Karuppanan Finance', email: fromEmail },
+        to: [{ email }],
+        subject,
+        htmlContent: html
+      })
+    });
+    if (!r.ok) throw new Error(`Brevo ${r.status}: ${await r.text()}`);
+    return;
+  }
+
   return transporter.sendMail({
-    from: 'Karuppanan Finance <deepeshkumart7@gmail.com>',
+    from: `Karuppanan Finance <${fromEmail}>`,
     to: email,
     subject,
-    html: `<h2>${heading}</h2><p>Your OTP is: <b style="font-size: 24px;">${otp}</b></p><p>It expires in 5 minutes.</p>`
+    html
   });
 }
 
@@ -81,6 +101,9 @@ const transporter = nodemailer.createTransport({
   port: 587,
   secure: false, // Must be false for port 587. It automatically upgrades to TLS.
   requireTLS: true,
+  connectionTimeout: 10000,
+  greetingTimeout: 10000,
+  socketTimeout: 15000,
   auth: {
     user: 'deepeshkumart7@gmail.com', 
     pass: 'ydoecucvbgxcwyqy' 
